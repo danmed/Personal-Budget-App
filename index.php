@@ -31,7 +31,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         $login_error = "Too many failed attempts. Wait " . (60 - $time_locked) . " seconds.";
     } else {
         $entered_pin = trim($_POST['pin_input']);
-        // Check both direct match and bcrypt hash support
         $is_valid = ($entered_pin === $SECURITY_PIN) || (password_verify($entered_pin, $SECURITY_PIN));
         
         if ($is_valid) {
@@ -109,6 +108,12 @@ try {
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
     ]);
+
+    // Auto-create settings table for income tracking if not present
+    $pdo->exec("CREATE TABLE IF NOT EXISTS app_settings (
+        setting_key VARCHAR(50) PRIMARY KEY,
+        setting_value VARCHAR(255) NOT NULL
+    )");
 } catch (PDOException $e) {
     die("Database connection failed: " . $e->getMessage());
 }
@@ -140,7 +145,20 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_sql') {
                 $r['is_paid']
             );
         }
-        echo implode(",\n", $inserts) . ";\n";
+        echo implode(",\n", $inserts) . ";\n\n";
+    }
+
+    $create_settings = $pdo->query("SHOW CREATE TABLE app_settings")->fetch(PDO::FETCH_NUM);
+    echo "DROP TABLE IF EXISTS `app_settings`;\n";
+    echo $create_settings[1] . ";\n\n";
+    $settings_rows = $pdo->query("SELECT * FROM app_settings")->fetchAll(PDO::FETCH_ASSOC);
+    if (!empty($settings_rows)) {
+        echo "INSERT INTO `app_settings` (`setting_key`, `setting_value`) VALUES\n";
+        $s_inserts = [];
+        foreach ($settings_rows as $sr) {
+            $s_inserts[] = sprintf("(%s, %s)", $pdo->quote($sr['setting_key']), $pdo->quote($sr['setting_value']));
+        }
+        echo implode(",\n", $s_inserts) . ";\n";
     }
     exit;
 }
@@ -161,11 +179,21 @@ function getOrdinalSuffix($day) {
     return $day . 'th';
 }
 
-// Current calendar day for urgency calculations
 $today_day = (int)date('j');
 
 // 5. HANDLE CRUD & BULK ACTIONS
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    
+    // Save Monthly Income from Modal
+    if ($_POST['action'] === 'save_income') {
+        $income_val = floatval($_POST['monthly_income']);
+        $stmt = $pdo->prepare("INSERT INTO app_settings (setting_key, setting_value) VALUES ('monthly_income', ?) ON DUPLICATE KEY UPDATE setting_value = ?");
+        $stmt->execute([$income_val, $income_val]);
+        header("Location: index.php");
+        exit;
+    }
+
+    // Add or Update Expense
     if ($_POST['action'] === 'add' || $_POST['action'] === 'update') {
         $name = trim($_POST['name']);
         $amount = floatval($_POST['amount']);
@@ -240,6 +268,11 @@ if (isset($_GET['edit_id'])) {
 }
 
 // 6. CALCULATIONS & DATA COMPILATION
+// Fetch Saved Monthly Income
+$income_stmt = $pdo->query("SELECT setting_value FROM app_settings WHERE setting_key = 'monthly_income'");
+$income_row = $income_stmt->fetch();
+$monthly_income = $income_row ? floatval($income_row['setting_value']) : 0.00;
+
 $cat_list_stmt = $pdo->query("SELECT DISTINCT category FROM expenses ORDER BY category ASC");
 $existing_categories = $cat_list_stmt->fetchAll(PDO::FETCH_COLUMN);
 
@@ -278,6 +311,8 @@ foreach ($raw_expenses as $exp) {
         $category_paid[$cat] += $amt;
     }
 }
+
+$net_leftover = $monthly_income - $global_total;
 ?>
 
 <!DOCTYPE html>
@@ -308,16 +343,31 @@ foreach ($raw_expenses as $exp) {
 
             <!-- Global Action Controls -->
             <div class="flex items-center gap-2 flex-wrap">
+                <!-- Income Modal Trigger -->
+                <button onclick="toggleIncomeModal()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 font-medium px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-sm" title="Configure Monthly Net Income">
+                    <i data-lucide="banknote" class="w-3.5 h-3.5 text-emerald-400"></i>
+                    <span>Income</span>
+                </button>
+
+                <!-- Calculator Toggle -->
                 <button onclick="toggleCalculator()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 font-medium px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-sm" title="On-Screen Calculator">
                     <i data-lucide="calculator" class="w-3.5 h-3.5 text-cyan-400"></i>
                     <span>Calc</span>
                 </button>
 
+                <!-- EV Charging Calculator -->
+                <button onclick="toggleEvModal()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 font-medium px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-sm" title="EV Public Charging Cost Calculator">
+                    <i data-lucide="zap" class="w-3.5 h-3.5 text-amber-400"></i>
+                    <span>EV Charge</span>
+                </button>
+
+                <!-- Database Backup -->
                 <a href="index.php?action=export_sql" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 font-medium px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-sm" title="Download .SQL Database Backup">
-                    <i data-lucide="download" class="w-3.5 h-3.5 text-emerald-400"></i>
+                    <i data-lucide="download" class="w-3.5 h-3.5 text-cyan-400"></i>
                     <span>Backup</span>
                 </a>
 
+                <!-- Reset Month -->
                 <form action="index.php" method="POST" onsubmit="return confirm('Reset all expenses to Unpaid for the new month?');" class="inline">
                     <input type="hidden" name="action" value="reset_all">
                     <button type="submit" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 font-medium px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-sm">
@@ -326,45 +376,62 @@ foreach ($raw_expenses as $exp) {
                     </button>
                 </form>
 
+                <!-- Lock Screen -->
                 <a href="index.php?logout=true" title="Lock App" class="bg-slate-800 hover:bg-rose-500/20 hover:text-rose-400 border border-slate-700 text-slate-400 p-2 rounded-lg text-xs transition-colors">
                     <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
                 </a>
             </div>
         </div>
 
-        <!-- GLOBAL STATS OVERVIEW CARDS -->
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8">
+        <!-- GLOBAL STATS OVERVIEW (4 CARDS) -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
             <!-- 1. Temp Holding -->
-            <div class="bg-slate-800/90 border border-slate-700/80 rounded-xl p-4 shadow-md flex items-center gap-4">
-                <div class="p-3 bg-amber-400/10 rounded-xl text-amber-400 border border-amber-400/20">
+            <div class="bg-slate-800/90 border border-slate-700/80 rounded-xl p-4 shadow-md flex items-center gap-3">
+                <div class="p-2.5 bg-amber-400/10 rounded-xl text-amber-400 border border-amber-400/20">
                     <i data-lucide="wallet" class="w-5 h-5"></i>
                 </div>
                 <div>
-                    <span class="text-[11px] text-slate-400 font-semibold tracking-wider uppercase block">Temp Holding</span>
-                    <span class="text-xl font-bold font-mono text-slate-50">£<?php echo number_format($temp_balance, 2); ?></span>
+                    <span class="text-[10px] text-slate-400 font-semibold tracking-wider uppercase block">Temp Holding</span>
+                    <span class="text-lg font-bold font-mono text-slate-50">£<?php echo number_format($temp_balance, 2); ?></span>
                 </div>
             </div>
 
             <!-- 2. Total Monthly Commitment -->
-            <div class="bg-slate-800/90 border border-slate-700/80 rounded-xl p-4 shadow-md flex items-center gap-4">
-                <div class="p-3 bg-cyan-400/10 rounded-xl text-cyan-400 border border-cyan-400/20">
+            <div class="bg-slate-800/90 border border-slate-700/80 rounded-xl p-4 shadow-md flex items-center gap-3">
+                <div class="p-2.5 bg-cyan-400/10 rounded-xl text-cyan-400 border border-cyan-400/20">
                     <i data-lucide="receipt" class="w-5 h-5"></i>
                 </div>
                 <div>
-                    <span class="text-[11px] text-slate-400 font-semibold tracking-wider uppercase block">Total Commitment</span>
-                    <span class="text-xl font-bold font-mono text-slate-50">£<?php echo number_format($global_total, 2); ?></span>
+                    <span class="text-[10px] text-slate-400 font-semibold tracking-wider uppercase block">Total Expenses</span>
+                    <span class="text-lg font-bold font-mono text-slate-50">£<?php echo number_format($global_total, 2); ?></span>
                 </div>
             </div>
 
             <!-- 3. Remaining Unpaid -->
-            <div class="bg-slate-800/90 border border-slate-700/80 rounded-xl p-4 shadow-md flex items-center gap-4">
-                <div class="p-3 bg-emerald-400/10 rounded-xl text-emerald-400 border border-emerald-400/20">
-                    <i data-lucide="check-circle" class="w-5 h-5"></i>
+            <div class="bg-slate-800/90 border border-slate-700/80 rounded-xl p-4 shadow-md flex items-center gap-3">
+                <div class="p-2.5 bg-blue-400/10 rounded-xl text-blue-400 border border-blue-400/20">
+                    <i data-lucide="hourglass" class="w-5 h-5"></i>
                 </div>
                 <div>
-                    <span class="text-[11px] text-slate-400 font-semibold tracking-wider uppercase block">Remaining To Pay</span>
-                    <span class="text-xl font-bold font-mono <?php echo $global_remaining > 0 ? 'text-amber-400' : 'text-emerald-400'; ?>">
+                    <span class="text-[10px] text-slate-400 font-semibold tracking-wider uppercase block">Remaining Left</span>
+                    <span class="text-lg font-bold font-mono <?php echo $global_remaining > 0 ? 'text-amber-400' : 'text-emerald-400'; ?>">
                         £<?php echo number_format($global_remaining, 2); ?>
+                    </span>
+                </div>
+            </div>
+
+            <!-- 4. Net Buffer / Leftover (Clickable to edit income) -->
+            <div onclick="toggleIncomeModal()" class="bg-slate-800/90 border border-slate-700/80 rounded-xl p-4 shadow-md flex items-center gap-3 cursor-pointer hover:border-slate-600 transition-colors group">
+                <div class="p-2.5 <?php echo $net_leftover >= 0 ? 'bg-emerald-400/10 text-emerald-400 border-emerald-400/20' : 'bg-rose-400/10 text-rose-400 border-rose-400/20'; ?> rounded-xl border">
+                    <i data-lucide="<?php echo $net_leftover >= 0 ? 'piggy-bank' : 'trending-down'; ?>" class="w-5 h-5"></i>
+                </div>
+                <div class="flex-1 min-w-0">
+                    <div class="flex items-center justify-between">
+                        <span class="text-[10px] text-slate-400 font-semibold tracking-wider uppercase block">Net Buffer</span>
+                        <i data-lucide="edit-3" class="w-3 h-3 text-slate-500 group-hover:text-cyan-400 transition-colors"></i>
+                    </div>
+                    <span class="text-lg font-bold font-mono truncate block <?php echo $net_leftover >= 0 ? 'text-emerald-400' : 'text-rose-400'; ?>">
+                        £<?php echo number_format($net_leftover, 2); ?>
                     </span>
                 </div>
             </div>
@@ -485,7 +552,6 @@ foreach ($raw_expenses as $exp) {
                                     </div>
                                     
                                     <div class="flex items-center gap-2">
-                                        <!-- Category Summary Pill -->
                                         <div class="flex items-center text-xs font-mono bg-slate-900/90 border border-slate-700/60 rounded-md overflow-hidden">
                                             <span class="px-2 py-0.5 text-slate-400 border-r border-slate-700/60">
                                                 Total: <strong class="text-slate-200">£<?php echo number_format($total_cat, 2); ?></strong>
@@ -495,7 +561,6 @@ foreach ($raw_expenses as $exp) {
                                             </span>
                                         </div>
 
-                                        <!-- Quick Pay All Category Button -->
                                         <?php if ($category_remaining[$catName] > 0): ?>
                                             <form action="index.php" method="POST" onsubmit="return confirm('Mark all items in <?php echo htmlspecialchars($catName); ?> as Paid?');" class="inline">
                                                 <input type="hidden" name="action" value="pay_category">
@@ -508,7 +573,6 @@ foreach ($raw_expenses as $exp) {
                                     </div>
                                 </div>
 
-                                <!-- Category Progress Bar -->
                                 <div class="mt-3 flex items-center gap-2">
                                     <div class="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden">
                                         <div class="bg-gradient-to-r from-cyan-500 to-emerald-400 h-1.5 rounded-full transition-all duration-500" style="width: <?php echo $pct_paid; ?>%"></div>
@@ -534,7 +598,6 @@ foreach ($raw_expenses as $exp) {
                                             $currently_editing = ($edit_mode && $edit_item['id'] == $item['id']);
                                             $is_unpaid = ($item['is_paid'] == 0);
                                             
-                                            // Urgency calculation
                                             $due = (int)$item['due_day'];
                                             $diff = $due - $today_day;
                                             $is_overdue = ($is_unpaid && $diff < 0);
@@ -577,7 +640,6 @@ foreach ($raw_expenses as $exp) {
                                                     <?php endif; ?>
                                                 </td>
 
-                                                <!-- Due Day with Dynamic Urgency Alerts -->
                                                 <td class="py-3 px-4 text-center">
                                                     <?php if ($is_overdue): ?>
                                                         <span class="inline-flex items-center gap-1 font-mono text-xs font-bold text-rose-400 bg-rose-500/10 border border-rose-500/30 px-2 py-0.5 rounded-md" title="Overdue!">
@@ -596,7 +658,6 @@ foreach ($raw_expenses as $exp) {
                                                     <?php endif; ?>
                                                 </td>
 
-                                                <!-- Edit & Delete Row Actions -->
                                                 <td class="py-3 px-4 text-right space-x-1 whitespace-nowrap">
                                                     <a href="index.php?edit_id=<?php echo $item['id']; ?>" class="text-slate-500 hover:text-cyan-400 p-1 rounded inline-block transition-colors">
                                                         <i data-lucide="edit-2" class="w-3.5 h-3.5"></i>
@@ -614,6 +675,117 @@ foreach ($raw_expenses as $exp) {
                     <?php endforeach; ?>
                 <?php endif; ?>
             </main>
+        </div>
+    </div>
+
+    <!-- MONTHLY INCOME MODAL -->
+    <div id="income-modal" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-sm w-full p-6 shadow-2xl">
+            <div class="flex items-center justify-between mb-4 border-b border-slate-700/60 pb-3">
+                <h3 class="text-base font-bold text-slate-100 flex items-center gap-2">
+                    <i data-lucide="banknote" class="w-5 h-5 text-emerald-400"></i> Monthly Income
+                </h3>
+                <button onclick="toggleIncomeModal()" class="text-slate-400 hover:text-slate-200">
+                    <i data-lucide="x" class="w-5 h-5"></i>
+                </button>
+            </div>
+            
+            <p class="text-xs text-slate-400 mb-4">Set your expected net monthly income to track your free cash buffer after all bills are covered.</p>
+            
+            <form action="index.php" method="POST" class="space-y-4">
+                <input type="hidden" name="action" value="save_income">
+                <div>
+                    <label class="block text-xs font-semibold text-slate-400 mb-1 uppercase tracking-wider">Take-Home Pay (£)</label>
+                    <input type="number" step="0.01" name="monthly_income" required placeholder="e.g. 2500.00"
+                        value="<?php echo $monthly_income > 0 ? htmlspecialchars($monthly_income) : ''; ?>"
+                        class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-2.5 text-lg font-mono focus:outline-none focus:border-cyan-500 text-slate-100">
+                </div>
+                <div class="flex gap-2">
+                    <button type="button" onclick="toggleIncomeModal()" class="w-1/2 bg-slate-700 hover:bg-slate-600 font-semibold py-2.5 rounded-xl text-sm transition-colors text-slate-200">
+                        Cancel
+                    </button>
+                    <button type="submit" class="w-1/2 bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-600 hover:to-emerald-600 font-semibold py-2.5 rounded-xl text-sm shadow-md transition-all text-white">
+                        Save
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- EV CHARGING COST CALCULATOR MODAL -->
+    <div id="ev-modal" onclick="if(event.target===this)toggleEvModal()" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl">
+            <div class="flex items-center justify-between mb-4 border-b border-slate-700/60 pb-3">
+                <h3 class="text-base font-bold text-slate-100 flex items-center gap-2">
+                    <i data-lucide="zap" class="w-5 h-5 text-amber-400"></i> EV Public Charge Calculator
+                </h3>
+                <button onclick="toggleEvModal()" class="text-slate-400 hover:text-slate-200">
+                    <i data-lucide="x" class="w-5 h-5"></i>
+                </button>
+            </div>
+
+            <div class="space-y-4">
+                <!-- Result Card -->
+                <div class="bg-slate-900 border border-slate-700/80 rounded-xl p-4 text-center">
+                    <span class="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block mb-1">Estimated Charge Cost</span>
+                    <div id="ev-total-cost" class="text-3xl font-mono font-black text-emerald-400">£0.00</div>
+                    <div id="ev-energy-summary" class="text-xs text-slate-400 font-mono mt-1">0.00 kWh needed</div>
+                </div>
+
+                <!-- Cost per kWh + Unit Toggle -->
+                <div>
+                    <div class="flex items-center justify-between mb-1">
+                        <label for="ev-rate" class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Cost per kWh</label>
+                        <div class="inline-flex rounded-lg bg-slate-900 border border-slate-700 p-0.5 text-[11px] font-semibold">
+                            <button type="button" id="ev-unit-pence" onclick="setEvUnit('p')" class="px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 transition-colors">p/kWh</button>
+                            <button type="button" id="ev-unit-pounds" onclick="setEvUnit('£')" class="px-2 py-0.5 rounded-md text-slate-400 hover:text-slate-200 transition-colors">£/kWh</button>
+                        </div>
+                    </div>
+                    <div class="relative">
+                        <input type="number" id="ev-rate" step="0.1" min="0" placeholder="e.g. 79" oninput="calculateEvCost()"
+                            class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-2.5 text-base font-mono focus:outline-none focus:border-cyan-500 text-slate-100 pr-16">
+                        <span id="ev-rate-suffix" class="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-400">p/kWh</span>
+                    </div>
+                </div>
+
+                <!-- Percent Needed -->
+                <div>
+                    <div class="flex items-center justify-between mb-1">
+                        <label for="ev-percent" class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Charge Needed (%)</label>
+                        <div class="flex gap-1">
+                            <button type="button" onclick="setEvPercent(20)" class="text-[11px] px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono">20%</button>
+                            <button type="button" onclick="setEvPercent(30)" class="text-[11px] px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono">30%</button>
+                            <button type="button" onclick="setEvPercent(50)" class="text-[11px] px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono">50%</button>
+                            <button type="button" onclick="setEvPercent(80)" class="text-[11px] px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-300 font-mono">80%</button>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-3">
+                        <input type="range" id="ev-percent-slider" min="0" max="100" step="1" value="30" oninput="syncEvPercent(this.value)"
+                            class="w-full accent-amber-400 cursor-pointer">
+                        <div class="relative w-24 shrink-0">
+                            <input type="number" id="ev-percent" min="0" max="100" step="1" value="30" oninput="syncEvPercent(this.value)"
+                                class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono focus:outline-none focus:border-cyan-500 text-slate-100 pr-7">
+                            <span class="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-400">%</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Battery Size (default 49 kWh) -->
+                <div>
+                    <label for="ev-battery" class="block text-xs font-semibold text-slate-400 mb-1 uppercase tracking-wider">Battery Capacity (kWh)</label>
+                    <input type="number" id="ev-battery" step="0.1" min="1" value="49" oninput="calculateEvCost()"
+                        class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-2 text-sm font-mono focus:outline-none focus:border-cyan-500 text-slate-300">
+                </div>
+
+                <div class="flex gap-2 pt-1">
+                    <button type="button" onclick="toggleEvModal()" class="w-1/2 bg-slate-700 hover:bg-slate-600 font-semibold py-2.5 rounded-xl text-sm transition-colors text-slate-200">
+                        Close
+                    </button>
+                    <button type="button" onclick="useEvCostInExpense()" class="w-1/2 bg-gradient-to-r from-amber-500 to-emerald-500 hover:from-amber-600 hover:to-emerald-600 font-semibold py-2.5 rounded-xl text-sm shadow-md transition-all text-slate-950">
+                        Use in Expense
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -662,6 +834,112 @@ foreach ($raw_expenses as $exp) {
     <!-- Scripts -->
     <script>
         lucide.createIcons();
+
+        // Income Modal Toggle
+        function toggleIncomeModal() {
+            const modal = document.getElementById("income-modal");
+            modal.classList.toggle("hidden");
+        }
+
+        // Close modal on escape key
+        document.addEventListener("keydown", function(e) {
+            if (e.key === "Escape") {
+                const incomeModal = document.getElementById("income-modal");
+                if (incomeModal && !incomeModal.classList.contains("hidden")) incomeModal.classList.add("hidden");
+                const evModal = document.getElementById("ev-modal");
+                if (evModal && !evModal.classList.contains("hidden")) evModal.classList.add("hidden");
+            }
+        });
+
+        // EV Charging Cost Calculator
+        let evRateUnit = localStorage.getItem("ev_rate_unit") || "p";
+
+        function toggleEvModal() {
+            const modal = document.getElementById("ev-modal");
+            modal.classList.toggle("hidden");
+            if (!modal.classList.contains("hidden")) {
+                initEvCalculator();
+                document.getElementById("ev-rate").focus();
+            }
+        }
+
+        function initEvCalculator() {
+            const savedBattery = localStorage.getItem("ev_battery_kwh");
+            const savedRate = localStorage.getItem("ev_last_rate");
+            const savedPct = localStorage.getItem("ev_last_pct");
+            if (savedBattery) document.getElementById("ev-battery").value = savedBattery;
+            if (savedRate !== null) document.getElementById("ev-rate").value = savedRate;
+            if (savedPct !== null) {
+                document.getElementById("ev-percent").value = savedPct;
+                document.getElementById("ev-percent-slider").value = Math.min(100, Math.max(0, parseFloat(savedPct) || 0));
+            }
+            setEvUnit(evRateUnit, false);
+            calculateEvCost();
+        }
+
+        function setEvUnit(unit, recalc = true) {
+            evRateUnit = unit;
+            localStorage.setItem("ev_rate_unit", unit);
+            const pBtn = document.getElementById("ev-unit-pence");
+            const gbpBtn = document.getElementById("ev-unit-pounds");
+            const suffix = document.getElementById("ev-rate-suffix");
+            const rateInput = document.getElementById("ev-rate");
+            if (unit === "p") {
+                pBtn.className = "px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 transition-colors";
+                gbpBtn.className = "px-2 py-0.5 rounded-md text-slate-400 hover:text-slate-200 transition-colors";
+                suffix.textContent = "p/kWh";
+                rateInput.placeholder = "e.g. 79";
+                rateInput.step = "0.1";
+            } else {
+                gbpBtn.className = "px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 transition-colors";
+                pBtn.className = "px-2 py-0.5 rounded-md text-slate-400 hover:text-slate-200 transition-colors";
+                suffix.textContent = "£/kWh";
+                rateInput.placeholder = "e.g. 0.79";
+                rateInput.step = "0.01";
+            }
+            if (recalc) calculateEvCost();
+        }
+
+        function setEvPercent(val) {
+            syncEvPercent(val);
+        }
+
+        function syncEvPercent(val) {
+            let pct = parseFloat(val);
+            if (isNaN(pct)) pct = 0;
+            pct = Math.max(0, Math.min(100, pct));
+            document.getElementById("ev-percent").value = val === "" ? "" : pct;
+            document.getElementById("ev-percent-slider").value = pct;
+            calculateEvCost();
+        }
+
+        function calculateEvCost() {
+            const battery = parseFloat(document.getElementById("ev-battery").value) || 0;
+            const rateRaw = parseFloat(document.getElementById("ev-rate").value) || 0;
+            const pct = parseFloat(document.getElementById("ev-percent").value) || 0;
+
+            localStorage.setItem("ev_battery_kwh", document.getElementById("ev-battery").value || "49");
+            localStorage.setItem("ev_last_rate", document.getElementById("ev-rate").value);
+            localStorage.setItem("ev_last_pct", document.getElementById("ev-percent").value);
+
+            const kwhNeeded = battery * (pct / 100);
+            const ratePounds = evRateUnit === "p" ? (rateRaw / 100) : rateRaw;
+            const totalCost = kwhNeeded * ratePounds;
+
+            document.getElementById("ev-total-cost").textContent = "£" + totalCost.toFixed(2);
+            document.getElementById("ev-energy-summary").textContent = kwhNeeded.toFixed(2) + " kWh (" + pct + "% of " + battery + " kWh)";
+            return totalCost;
+        }
+
+        function useEvCostInExpense() {
+            const totalCost = calculateEvCost();
+            const amountInput = document.querySelector('input[name="amount"]');
+            const nameInput = document.querySelector('input[name="name"]');
+            if (amountInput) amountInput.value = totalCost.toFixed(2);
+            if (nameInput && !nameInput.value.trim()) nameInput.value = "EV Charging (Public)";
+            toggleEvModal();
+            if (amountInput) amountInput.focus();
+        }
 
         // Scroll Position Memory
         window.addEventListener("beforeunload", function () {
